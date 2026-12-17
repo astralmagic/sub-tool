@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.18";
+const app_version = "0.1.19";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -1769,10 +1769,12 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const group_hash = try makeGroupHashAlloc(allocator, node, options);
         defer if (group_hash) |v| allocator.free(v);
         const ai = effectiveAllowInsecure(node, options);
-        const alpn_h2 = try hasToken(allocator, node.alpn, "h2");
-        const alpn_http = try hasToken(allocator, node.alpn, "http/1.1");
         const network = node.network orelse "tcp";
         const security = node.security orelse "none";
+        const alpn_h3 = std.mem.eql(u8, network, "xhttp") and std.mem.eql(u8, security, "tls") and
+            try hasToken(allocator, node.alpn, "h3");
+        const alpn_h2 = if (alpn_h3) false else try hasToken(allocator, node.alpn, "h2");
+        const alpn_http = if (alpn_h3) false else try hasToken(allocator, node.alpn, "http/1.1");
         const mode_value = try rawUriQueryValueAlloc(allocator, node, "mode");
         defer if (mode_value) |v| allocator.free(v);
         const authority_value = try rawUriQueryValueAlloc(allocator, node, "authority");
@@ -1820,6 +1822,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "xray_network_path", path_value);
         try jsonFieldString(writer, &first, "xray_network_security", security);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_ai", if (ai) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_h3", if (alpn_h3) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_h2", if (alpn_h2) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_http", if (alpn_http) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_sni", node.sni);
@@ -4298,6 +4301,24 @@ test "parse vless link" {
     try std.testing.expectEqualStrings("example.com", node.server);
     try std.testing.expectEqual(@as(u16, 443), node.port);
     try std.testing.expectEqualStrings("mlkem768x25519plus.native.0rtt.test", node.method.?);
+}
+
+test "VLESS H3 overrides other ALPN only for XHTTP over TLS" {
+    const allocator = std.testing.allocator;
+    const options = Options{ .command = .parse_uri_lines, .format = .fancyss };
+    const prefix = "vless://11111111-1111-1111-1111-111111111111@example.com:443?alpn=h3%2Ch2%2Chttp%2F1.1&type=";
+    for ([_][]const u8{ "xhttp&security=tls", "ws&security=tls", "grpc&security=tls", "tcp&security=tls" }) |params| {
+        const line = try std.mem.concat(allocator, u8, &.{ prefix, params });
+        defer allocator.free(line);
+        var node = try parseVlessLike(allocator, "vless", line, options);
+        defer node.deinit(allocator);
+        const json = (try buildFancyssNodeJsonAlloc(allocator, node, options)).?;
+        defer allocator.free(json);
+        const h3 = std.mem.eql(u8, params, "xhttp&security=tls");
+        try std.testing.expectEqual(h3, std.mem.indexOf(u8, json, "xray_network_security_alpn_h3") != null);
+        try std.testing.expectEqual(!h3, std.mem.indexOf(u8, json, "xray_network_security_alpn_h2") != null);
+        try std.testing.expectEqual(!h3, std.mem.indexOf(u8, json, "xray_network_security_alpn_http") != null);
+    }
 }
 
 test "parse vmess link" {
