@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.20";
+const app_version = "0.1.21";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -95,6 +95,12 @@ const Options = struct {
     hy2_cg_opt: ?[]const u8 = null,
     log_level: LogLevel = .none,
     log_output: ?[]const u8 = null,
+
+    fn withLinkGroup(self: Options, group: ?[]const u8) Options {
+        var resolved = self;
+        if (group) |value| resolved.group = value;
+        return resolved;
+    }
 };
 
 const NormalizedNode = struct {
@@ -3154,14 +3160,14 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
     else
         hp.host;
     const raw_group = try queryValueAlloc(allocator, query_split.query, "group");
-    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, true) else null;
     defer if (raw_group) |v| allocator.free(v);
+    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, true) else null;
     defer if (group) |v| allocator.free(v);
 
-    var node = try baseNode(allocator, "ss", final_name, hp.host, hp.port, options);
+    var node = try baseNode(allocator, "ss", final_name, hp.host, hp.port, options.withLinkGroup(group));
+    errdefer node.deinit(allocator);
     node.method = try allocator.dupe(u8, method);
     node.password = try allocator.dupe(u8, password);
-    if (group) |g| node.group = try allocator.dupe(u8, g);
     if (plugin_value) |plugin_raw| {
         node.protocol = try allocator.dupe(u8, "plugin");
         if (std.mem.indexOf(u8, plugin_raw, "obfs=")) |_| {
@@ -3196,8 +3202,8 @@ fn parseSsr(allocator: std.mem.Allocator, line: []const u8, options: Options) !N
     const remarks = try decodeOptionalB64QueryValue(allocator, query, "remarks");
     defer if (remarks) |v| allocator.free(v);
     const raw_group = try decodeOptionalB64QueryValue(allocator, query, "group");
-    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, false) else null;
     defer if (raw_group) |v| allocator.free(v);
+    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, false) else null;
     defer if (group) |v| allocator.free(v);
     const obfsparam = try decodeOptionalB64QueryValue(allocator, query, "obfsparam");
     defer if (obfsparam) |v| allocator.free(v);
@@ -3205,8 +3211,8 @@ fn parseSsr(allocator: std.mem.Allocator, line: []const u8, options: Options) !N
     defer if (protoparam) |v| allocator.free(v);
 
     const final_name = if (remarks) |v| v else server;
-    var node = try baseNode(allocator, "ssr", final_name, server, port, options);
-    if (group) |v| node.group = try allocator.dupe(u8, v);
+    var node = try baseNode(allocator, "ssr", final_name, server, port, options.withLinkGroup(group));
+    errdefer node.deinit(allocator);
     node.protocol = try allocator.dupe(u8, protocol);
     node.method = try allocator.dupe(u8, method);
     node.password = try allocator.dupe(u8, password);
@@ -3514,6 +3520,7 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
     defer allocator.free(name);
 
     var node = try baseNode(allocator, "anytls", name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
     node.password = try urlDecodeAlloc(allocator, password);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |value| node.sni = value;
     if (try queryBoolValue(query_main.query, "insecure")) |value| node.allow_insecure = value;
@@ -4270,6 +4277,61 @@ test "parse ss link" {
     try std.testing.expectEqualStrings("Node", node.name);
     try std.testing.expectEqualStrings("example.com", node.server);
     try std.testing.expectEqual(@as(u16, 443), node.port);
+}
+
+test "URI cleanup: SS link group overrides the default only when usable" {
+    const allocator = std.testing.allocator;
+    const options = Options{ .command = .parse_uri_lines, .group = "outer", .source_tag = "test" };
+    const ss = "ss://aes-128-gcm:secret@a.example:443";
+    const cases = [_]struct { line: []const u8, expected: []const u8 }{
+        .{ .line = ss ++ "?group=aW5uZXI=", .expected = "inner" },
+        .{ .line = ss ++ "?group=bnVsbA==", .expected = "outer" },
+        .{ .line = ss, .expected = "outer" },
+    };
+    for (cases) |case| {
+        var node = try parseLine(allocator, case.line, options);
+        defer node.deinit(allocator);
+        try std.testing.expectEqualStrings(case.expected, node.group.?);
+        try std.testing.expectEqualStrings("test", node.source_tag.?);
+    }
+}
+
+test "URI cleanup: SSR link group overrides the default" {
+    const allocator = std.testing.allocator;
+    const encoded = try base64EncodeAlloc(allocator, "a.example:443:origin:aes-128-gcm:plain:c2VjcmV0/?group=aW5uZXI=");
+    defer allocator.free(encoded);
+    const line = try std.mem.concat(allocator, u8, &.{ "ssr://", encoded });
+    defer allocator.free(line);
+    var node = try parseLine(allocator, line, .{ .command = .parse_uri_lines, .group = "outer" });
+    defer node.deinit(allocator);
+    try std.testing.expectEqualStrings("inner", node.group.?);
+}
+
+test "URI cleanup: AnyTLS rejects invalid SNI and continues parsing later nodes" {
+    const allocator = std.testing.allocator;
+    const invalid = "anytls://secret@a.example:443?sni=%ZZ";
+    const options = Options{ .command = .parse_uri_lines };
+    try std.testing.expectError(error.InvalidPercentEncoding, parseLine(allocator, invalid, options));
+    var result = try parseSubscription(allocator, invalid ++ "\nanytls://pass@b.example:443?sni=cdn.example\n", options);
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), result.invalid_lines);
+    try std.testing.expectEqual(@as(usize, 1), result.nodes.items.len);
+    try std.testing.expectEqualStrings("cdn.example", result.nodes.items[0].sni.?);
+}
+
+test "URI cleanup: AnyTLS releases partial nodes on allocation failure" {
+    const Case = struct {
+        fn parse(allocator: std.mem.Allocator) !void {
+            var node = try parseLine(allocator, "anytls://secret@a.example:443?sni=cdn.example#name", .{
+                .command = .parse_uri_lines,
+                .group = "outer",
+                .source_tag = "test",
+                .include_raw = true,
+            });
+            defer node.deinit(allocator);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.parse, .{});
 }
 
 test "parse ss link with amp group" {
