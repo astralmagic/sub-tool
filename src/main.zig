@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.18";
+const app_version = "0.1.19";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -1769,8 +1769,9 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const group_hash = try makeGroupHashAlloc(allocator, node, options);
         defer if (group_hash) |v| allocator.free(v);
         const ai = effectiveAllowInsecure(node, options);
-        const alpn_h2 = try hasToken(allocator, node.alpn, "h2");
-        const alpn_http = try hasToken(allocator, node.alpn, "http/1.1");
+        const alpn_h3 = try hasToken(allocator, node.alpn, "h3");
+        const alpn_h2 = if (alpn_h3) false else try hasToken(allocator, node.alpn, "h2");
+        const alpn_http = if (alpn_h3) false else try hasToken(allocator, node.alpn, "http/1.1");
         const network = node.network orelse "tcp";
         const security = node.security orelse "none";
         const mode_value = try rawUriQueryValueAlloc(allocator, node, "mode");
@@ -1820,6 +1821,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "xray_network_path", path_value);
         try jsonFieldString(writer, &first, "xray_network_security", security);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_ai", if (ai) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_h3", if (alpn_h3) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_h2", if (alpn_h2) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_http", if (alpn_http) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_sni", node.sni);
