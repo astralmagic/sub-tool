@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.21";
+const app_version = "0.1.22";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -117,6 +117,7 @@ const NormalizedNode = struct {
     password: ?[]const u8 = null,
     uuid: ?[]const u8 = null,
     network: ?[]const u8 = null,
+    xhttp_mode: ?[]const u8 = null,
     security: ?[]const u8 = null,
     host: ?[]const u8 = null,
     path: ?[]const u8 = null,
@@ -148,6 +149,7 @@ const NormalizedNode = struct {
         if (self.password) |v| allocator.free(v);
         if (self.uuid) |v| allocator.free(v);
         if (self.network) |v| allocator.free(v);
+        if (self.xhttp_mode) |v| allocator.free(v);
         if (self.security) |v| allocator.free(v);
         if (self.host) |v| allocator.free(v);
         if (self.path) |v| allocator.free(v);
@@ -179,6 +181,13 @@ const ClashProxy = struct {
     plugin_host: ?[]u8 = null,
     network: ?[]u8 = null,
     sni: ?[]u8 = null,
+    uuid: ?[]u8 = null,
+    tls: ?bool = null,
+    encryption: ?[]u8 = null,
+    flow: ?[]u8 = null,
+    xhttp_mode: ?[]u8 = null,
+    xhttp_path: ?[]u8 = null,
+    xhttp_host: ?[]u8 = null,
     ws_path: ?[]u8 = null,
     ws_host: ?[]u8 = null,
     grpc_service_name: ?[]u8 = null,
@@ -202,6 +211,12 @@ const ClashProxy = struct {
         if (self.plugin_host) |v| allocator.free(v);
         if (self.network) |v| allocator.free(v);
         if (self.sni) |v| allocator.free(v);
+        if (self.uuid) |v| allocator.free(v);
+        if (self.encryption) |v| allocator.free(v);
+        if (self.flow) |v| allocator.free(v);
+        if (self.xhttp_mode) |v| allocator.free(v);
+        if (self.xhttp_path) |v| allocator.free(v);
+        if (self.xhttp_host) |v| allocator.free(v);
         if (self.ws_path) |v| allocator.free(v);
         if (self.ws_host) |v| allocator.free(v);
         if (self.grpc_service_name) |v| allocator.free(v);
@@ -1792,7 +1807,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
             try hasToken(allocator, node.alpn, "h3");
         const alpn_h2 = if (alpn_h3) false else try hasToken(allocator, node.alpn, "h2");
         const alpn_http = if (alpn_h3) false else try hasToken(allocator, node.alpn, "http/1.1");
-        const mode_value = try rawUriQueryValueAlloc(allocator, node, "mode");
+        const mode_value = if (std.mem.eql(u8, network, "grpc")) try rawUriQueryValueAlloc(allocator, node, "mode") else null;
         defer if (mode_value) |v| allocator.free(v);
         const authority_value = try rawUriQueryValueAlloc(allocator, node, "authority");
         defer if (authority_value) |v| allocator.free(v);
@@ -1813,7 +1828,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         };
         const headtype = node.protocol;
         const x_grpc_mode = if (std.mem.eql(u8, network, "grpc")) (mode_value orelse "gun") else null;
-        const x_xhttp_mode = if (std.mem.eql(u8, network, "xhttp")) mode_value else null;
+        const x_xhttp_mode = if (std.mem.eql(u8, network, "xhttp")) node.xhttp_mode else null;
         const kcp_seed = if (std.mem.eql(u8, network, "kcp")) path_value else null;
         const encryption = if (node.method) |v| v else if (std.mem.eql(u8, node.scheme, "vmess")) "auto" else "none";
 
@@ -2399,6 +2414,7 @@ const ClashSection = enum {
     plugin_opts,
     ws_opts,
     ws_headers,
+    xhttp_opts,
     grpc_opts,
     reality_opts,
     alpn_list,
@@ -2502,7 +2518,8 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
         if (indent <= proxies_indent) break;
         if (indent == item_indent and std.mem.startsWith(u8, trimmed, "- ")) break;
 
-        if (section != .root and indent <= section_indent) {
+        const indentless_alpn = section == .alpn_list and indent == section_indent and std.mem.startsWith(u8, trimmed, "- ");
+        if (section != .root and indent <= section_indent and !indentless_alpn) {
             section = .root;
             continue;
         }
@@ -2524,6 +2541,9 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                     } else if (stringEqualsIgnoreCase(kv.key, "ws-opts")) {
                         section = .ws_opts;
                         section_indent = indent;
+                    } else if (stringEqualsIgnoreCase(kv.key, "xhttp-opts")) {
+                        section = .xhttp_opts;
+                        section_indent = indent;
                     } else if (stringEqualsIgnoreCase(kv.key, "grpc-opts")) {
                         section = .grpc_opts;
                         section_indent = indent;
@@ -2541,11 +2561,13 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                     continue;
                 }
 
-                if ((stringEqualsIgnoreCase(kv.key, "plugin-opts") or stringEqualsIgnoreCase(kv.key, "ws-opts") or stringEqualsIgnoreCase(kv.key, "grpc-opts") or stringEqualsIgnoreCase(kv.key, "reality-opts")) and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
+                if ((stringEqualsIgnoreCase(kv.key, "plugin-opts") or stringEqualsIgnoreCase(kv.key, "ws-opts") or stringEqualsIgnoreCase(kv.key, "xhttp-opts") or stringEqualsIgnoreCase(kv.key, "grpc-opts") or stringEqualsIgnoreCase(kv.key, "reality-opts")) and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
                     const nested_section: ClashSection = if (stringEqualsIgnoreCase(kv.key, "plugin-opts"))
                         .plugin_opts
                     else if (stringEqualsIgnoreCase(kv.key, "ws-opts"))
                         .ws_opts
+                    else if (stringEqualsIgnoreCase(kv.key, "xhttp-opts"))
+                        .xhttp_opts
                     else if (stringEqualsIgnoreCase(kv.key, "grpc-opts"))
                         .grpc_opts
                     else
@@ -2562,7 +2584,7 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                 try assignClashProxyScalar(allocator, proxy, .root, kv.key, kv.value);
                 idx += 1;
             },
-            .plugin_opts, .grpc_opts, .reality_opts, .ss_opts => {
+            .plugin_opts, .xhttp_opts, .grpc_opts, .reality_opts, .ss_opts => {
                 const kv = splitYamlKeyValue(trimmed) orelse {
                     idx += 1;
                     continue;
@@ -2754,6 +2776,8 @@ fn parseClashFlowMapIntoProxy(allocator: std.mem.Allocator, proxy: *ClashProxy, 
                     try parseClashFlowMapIntoProxy(allocator, proxy, .plugin_opts, kv.value[1 .. kv.value.len - 1]);
                 } else if (stringEqualsIgnoreCase(kv.key, "ws-opts")) {
                     try parseClashFlowMapIntoProxy(allocator, proxy, .ws_opts, kv.value[1 .. kv.value.len - 1]);
+                } else if (stringEqualsIgnoreCase(kv.key, "xhttp-opts")) {
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_opts, kv.value[1 .. kv.value.len - 1]);
                 } else if (stringEqualsIgnoreCase(kv.key, "grpc-opts")) {
                     try parseClashFlowMapIntoProxy(allocator, proxy, .grpc_opts, kv.value[1 .. kv.value.len - 1]);
                 } else if (stringEqualsIgnoreCase(kv.key, "reality-opts")) {
@@ -2912,6 +2936,17 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 setOwnedOptionalString(allocator, &proxy.plugin, value);
                 return;
             }
+            inline for (.{ "uuid", "flow", "encryption" }) |field| {
+                if (stringEqualsIgnoreCase(key, field)) {
+                    setOwnedOptionalString(allocator, &@field(proxy, field), value);
+                    return;
+                }
+            }
+            if (stringEqualsIgnoreCase(key, "tls")) {
+                proxy.tls = yamlScalarBool(value);
+                allocator.free(value);
+                return;
+            }
             if (stringEqualsIgnoreCase(key, "network")) {
                 setOwnedOptionalString(allocator, &proxy.network, value);
                 return;
@@ -2964,6 +2999,14 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
             if (stringEqualsIgnoreCase(key, "host")) {
                 setOwnedOptionalString(allocator, &proxy.ws_host, value);
                 return;
+            }
+        },
+        .xhttp_opts => {
+            inline for (.{ "mode", "path", "host" }) |field| {
+                if (stringEqualsIgnoreCase(key, field)) {
+                    setOwnedOptionalString(allocator, &@field(proxy, "xhttp_" ++ field), value);
+                    return;
+                }
             }
         },
         .grpc_opts => {
@@ -3021,6 +3064,32 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         if (proxy.plugin_mode) |v| node.obfs = try allocator.dupe(u8, v);
         if (proxy.plugin_host) |v| node.obfs_host = try allocator.dupe(u8, v);
         node.tfo = proxy.tfo;
+        return node;
+    }
+
+    if (stringEqualsIgnoreCase(proxy_type, "vless")) {
+        // Only import the transport we can represent. Never turn REALITY into TLS.
+        if (!stringEqualsIgnoreCase(proxy.network orelse "", "xhttp") or !(proxy.tls orelse false) or
+            proxy.reality_public_key != null or proxy.reality_short_id != null or
+            (proxy.flow orelse "").len != 0) return error.UnsupportedScheme;
+        const uuid = proxy.uuid orelse return error.InvalidUri;
+        if (uuid.len == 0) return error.InvalidUri;
+        if (proxy.xhttp_mode) |mode| {
+            if (!std.mem.eql(u8, mode, "auto") and !std.mem.eql(u8, mode, "packet-up") and
+                !std.mem.eql(u8, mode, "stream-up") and !std.mem.eql(u8, mode, "stream-one")) return error.UnsupportedScheme;
+        }
+        var node = try baseNode(allocator, "vless", name, server, port, options);
+        errdefer node.deinit(allocator);
+        node.uuid = try allocator.dupe(u8, uuid);
+        node.network = try allocator.dupe(u8, "xhttp");
+        node.security = try allocator.dupe(u8, "tls");
+        if (proxy.encryption) |v| node.method = try allocator.dupe(u8, v);
+        if (proxy.xhttp_path) |v| node.path = try allocator.dupe(u8, v);
+        if (proxy.xhttp_host) |v| node.host = try allocator.dupe(u8, v);
+        inline for (.{ "xhttp_mode", "sni", "alpn", "fingerprint" }) |field| {
+            if (@field(proxy, field)) |v| @field(node, field) = try allocator.dupe(u8, v);
+        }
+        node.allow_insecure = proxy.skip_cert_verify;
         return node;
     }
 
@@ -3339,10 +3408,14 @@ fn parseVlessLike(allocator: std.mem.Allocator, scheme: []const u8, line: []cons
     defer allocator.free(name);
 
     var node = try baseNode(allocator, scheme, name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
     node.uuid = try allocator.dupe(u8, userinfo);
     if (query_main.query.len > 0) {
         if (try queryValueAlloc(allocator, query_main.query, "encryption")) |v| node.method = v;
         if (try queryValueAlloc(allocator, query_main.query, "type")) |v| node.network = v;
+        if (std.mem.eql(u8, node.network orelse "", "xhttp")) {
+            node.xhttp_mode = try queryValueAlloc(allocator, query_main.query, "mode");
+        }
         if (try queryValueAlloc(allocator, query_main.query, "security")) |v| node.security = v;
         if (try queryValueAlloc(allocator, query_main.query, "host")) |v| node.host = v;
         if (try queryValueAlloc(allocator, query_main.query, "path")) |v| node.path = v;
@@ -4657,4 +4730,48 @@ test "extract html redirect target" {
         defer if (value) |v| allocator.free(v);
         try std.testing.expectEqualStrings("https://bigairport.icu/api/v1/client/subscribe?token=1&js=2", value.?);
     }
+}
+
+test "VLESS XHTTP preserves stream-one and H3 for URI and Clash without retaining raw links" {
+    const allocator = std.testing.allocator;
+    const options = Options{ .command = .parse_uri_lines, .format = .fancyss };
+    const samples = [_][]const u8{
+        "vless://11111111-1111-4111-8111-111111111111@example.com:443?type=xhttp&security=tls&host=cdn.example&path=%2Ftest&sni=tls.example&mode=stream-one&alpn=h3#test",
+        "proxies:\n  - name: test\n    type: vless\n    uuid: 11111111-1111-4111-8111-111111111111\n    server: example.com\n    port: 443\n    tls: true\n    servername: tls.example\n    network: xhttp\n    alpn: [h3, h2]\n    xhttp-opts:\n      path: /test\n      host: cdn.example\n      mode: stream-one\n",
+        "proxies:\n  - name: test\n    type: vless\n    uuid: 11111111-1111-4111-8111-111111111111\n    server: example.com\n    port: 443\n    tls: true\n    servername: tls.example\n    network: xhttp\n    alpn:\n    - h3\n    xhttp-opts: {host: cdn.example, path: /test, mode: stream-one}\n",
+        "proxies:\n  - {name: test, type: vless, uuid: 11111111-1111-4111-8111-111111111111, server: example.com, port: 443, tls: true, sni: tls.example, network: xhttp, alpn: [h3], xhttp-opts: {host: cdn.example, path: /test, mode: stream-one}}\n",
+    };
+    for (samples) |sample| {
+        var result = try parseSubscription(allocator, sample, options);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(1, result.nodes.items.len);
+        const node = result.nodes.items[0];
+        try std.testing.expect(node.raw_uri == null);
+        const json = (try buildFancyssNodeJsonAlloc(allocator, node, options)).?;
+        defer allocator.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("stream-one", jsonObjectString(obj, "xray_xhttp_mode") orelse "");
+        try std.testing.expectEqualStrings("1", jsonObjectString(obj, "xray_network_security_alpn_h3") orelse "");
+        try std.testing.expect(!obj.contains("xray_network_security_alpn_h2"));
+        try std.testing.expectEqualStrings("/test", jsonObjectString(obj, "xray_network_path").?);
+        try std.testing.expectEqualStrings("cdn.example", jsonObjectString(obj, "xray_network_host").?);
+        try std.testing.expectEqualStrings("tls.example", jsonObjectString(obj, "xray_network_security_sni").?);
+    }
+}
+
+test "Clash XHTTP rejects missing UUID and unsupported TLS variants, keeps adjacent nodes" {
+    const allocator = std.testing.allocator;
+    const sample =
+        "proxies:\n" ++
+        "  - {name: missing, type: vless, network: xhttp, server: a.example, port: 443, tls: true}\n" ++
+        "  - {name: reality, type: vless, network: xhttp, server: a.example, port: 443, uuid: a, tls: true, reality-opts: {public-key: pk}}\n" ++
+        "  - {name: plain, type: vless, network: xhttp, server: a.example, port: 443, uuid: a, tls: false, alpn: [h3]}\n" ++
+        "  - {name: other, type: trojan, server: b.example, port: 443, password: example}\n";
+    var result = try parseSubscription(allocator, sample, .{ .command = .parse_uri_lines });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(1, result.invalid_lines);
+    try std.testing.expectEqual(2, result.ignored_lines);
+    try std.testing.expectEqualStrings("other", result.nodes.items[0].name);
 }

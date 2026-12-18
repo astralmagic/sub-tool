@@ -89,6 +89,7 @@ sub-tool version
 - `ss`
 - `ss2022`
 - `ss + obfs`
+- `vless`（XHTTP + TLS，支持 `xhttp-opts.mode/path/host` 和 `alpn: [h3]`）
 - `trojan`
 - `anytls`
 
