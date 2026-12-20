@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.23";
+const app_version = "0.1.24";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
