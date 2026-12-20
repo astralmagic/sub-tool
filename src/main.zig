@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.22";
+const app_version = "0.1.23";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3178,44 +3178,71 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
         plugin_value = try queryValueAlloc(allocator, query_split.query, "plugin");
     }
 
-    const decoded_candidate = extractSsUserinfoCandidate(body);
-    const main_decoded = try maybeDecodeBase64Lossy(allocator, decoded_candidate);
+    const raw_candidate = extractSsUserinfoCandidate(body);
+    const has_raw_colon = std.mem.indexOfScalar(u8, raw_candidate, ':') != null;
+    var pct_candidate_owned: ?[]u8 = null;
+    defer if (pct_candidate_owned) |buf| allocator.free(buf);
+    var main_decoded: ?[]u8 = null;
     defer if (main_decoded) |buf| allocator.free(buf);
+    var decoded_method_owned: ?[]u8 = null;
+    defer if (decoded_method_owned) |buf| allocator.free(buf);
+    var decoded_password_owned: ?[]u8 = null;
+    defer if (decoded_password_owned) |buf| allocator.free(buf);
 
     var method: []const u8 = "";
     var password: []const u8 = "";
     var hostport: []const u8 = "";
 
-    if (main_decoded) |decoded| {
-        const decoded_parts = if (remark.len == 0)
-            splitFragment(decoded)
-        else
-            splitFragment(decoded[0..decoded.len]);
-        if (remark.len == 0 and decoded_parts.fragment.len > 0) {
-            inner_remark = try sanitizeSsRemarkAlloc(allocator, decoded_parts.fragment);
-        }
-        if (std.mem.indexOfScalar(u8, decoded_parts.before, '@')) |_| {
-            const at = std.mem.lastIndexOfScalar(u8, decoded_parts.before, '@').?;
-            const userinfo = decoded_parts.before[0..at];
-            hostport = decoded_parts.before[at + 1 ..];
-            const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
-            method = userinfo[0..mp];
-            password = userinfo[mp + 1 ..];
-        } else {
-            const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
-            const userinfo_decoded = decoded_parts.before;
-            const mp = std.mem.indexOfScalar(u8, userinfo_decoded, ':') orelse return error.InvalidUri;
-            method = userinfo_decoded[0..mp];
-            password = userinfo_decoded[mp + 1 ..];
-            hostport = body[at + 1 ..];
-        }
-    } else {
+    if (has_raw_colon) {
         const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
         const userinfo = body[0..at];
         const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
-        method = userinfo[0..mp];
-        password = userinfo[mp + 1 ..];
+        decoded_method_owned = try percentDecodeLenientAlloc(allocator, userinfo[0..mp]);
+        decoded_password_owned = try percentDecodeLenientAlloc(allocator, userinfo[mp + 1 ..]);
+        method = decoded_method_owned.?;
+        password = decoded_password_owned.?;
         hostport = body[at + 1 ..];
+    } else {
+        const decoded_candidate = blk: {
+            if (std.mem.indexOfScalar(u8, raw_candidate, '%') != null) {
+                pct_candidate_owned = try percentDecodeLenientAlloc(allocator, raw_candidate);
+                break :blk pct_candidate_owned.?;
+            }
+            break :blk raw_candidate;
+        };
+        main_decoded = try maybeDecodeBase64Lossy(allocator, decoded_candidate);
+
+        if (main_decoded) |decoded| {
+            const decoded_parts = if (remark.len == 0)
+                splitFragment(decoded)
+            else
+                splitFragment(decoded[0..decoded.len]);
+            if (remark.len == 0 and decoded_parts.fragment.len > 0) {
+                inner_remark = try sanitizeSsRemarkAlloc(allocator, decoded_parts.fragment);
+            }
+            if (std.mem.indexOfScalar(u8, decoded_parts.before, '@')) |_| {
+                const at = std.mem.lastIndexOfScalar(u8, decoded_parts.before, '@').?;
+                const userinfo = decoded_parts.before[0..at];
+                hostport = decoded_parts.before[at + 1 ..];
+                const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
+                method = userinfo[0..mp];
+                password = userinfo[mp + 1 ..];
+            } else {
+                const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
+                const userinfo_decoded = decoded_parts.before;
+                const mp = std.mem.indexOfScalar(u8, userinfo_decoded, ':') orelse return error.InvalidUri;
+                method = userinfo_decoded[0..mp];
+                password = userinfo_decoded[mp + 1 ..];
+                hostport = body[at + 1 ..];
+            }
+        } else {
+            const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
+            const userinfo = decoded_candidate;
+            const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
+            method = userinfo[0..mp];
+            password = userinfo[mp + 1 ..];
+            hostport = body[at + 1 ..];
+        }
     }
     hostport = std.mem.trimRight(u8, hostport, "/");
 
@@ -3444,11 +3471,12 @@ fn parseTrojan(allocator: std.mem.Allocator, line: []const u8, options: Options)
     const hostport = authority[at + 1 ..];
     const hp = try splitHostPortAlloc(allocator, hostport);
     defer hp.deinit(allocator);
-    const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
+    const name = if (parts.fragment.len > 0) try percentDecodeLenientAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
     defer allocator.free(name);
 
     var node = try baseNode(allocator, "trojan", name, hp.host, hp.port, options);
-    node.password = try allocator.dupe(u8, password);
+    errdefer node.deinit(allocator);
+    node.password = try percentDecodeLenientAlloc(allocator, password);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
     if (try queryValueAlloc(allocator, query_main.query, "peer")) |v| {
         if (node.sni == null) {
@@ -3481,12 +3509,13 @@ fn parseNaive(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8
     const colon = std.mem.indexOfScalar(u8, auth, ':') orelse return error.InvalidUri;
     const username = auth[0..colon];
     const password = auth[colon + 1 ..];
-    const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
+    const name = if (parts.fragment.len > 0) try percentDecodeLenientAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
     defer allocator.free(name);
 
     var node = try baseNode(allocator, scheme, name, hp.host, hp.port, options);
-    node.username = try allocator.dupe(u8, username);
-    node.password = try allocator.dupe(u8, password);
+    errdefer node.deinit(allocator);
+    node.username = try percentDecodeLenientAlloc(allocator, username);
+    node.password = try percentDecodeLenientAlloc(allocator, password);
     node.protocol = try allocator.dupe(u8, scheme["naive+".len..]);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
     if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
@@ -4123,6 +4152,27 @@ fn urlDecodeAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             try out.append(allocator, (hi << 4) | lo);
             i += 3;
             continue;
+        }
+        try out.append(allocator, input[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn percentDecodeLenientAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == '%' and i + 2 < input.len) {
+            if (hexNibble(input[i + 1])) |hi| {
+                if (hexNibble(input[i + 2])) |lo| {
+                    try out.append(allocator, (hi << 4) | lo);
+                    i += 3;
+                    continue;
+                } else |_| {}
+            } else |_| {}
         }
         try out.append(allocator, input[i]);
         i += 1;
@@ -4774,4 +4824,73 @@ test "Clash XHTTP rejects missing UUID and unsupported TLS variants, keeps adjac
     try std.testing.expectEqual(1, result.invalid_lines);
     try std.testing.expectEqual(2, result.ignored_lines);
     try std.testing.expectEqualStrings("other", result.nodes.items[0].name);
+}
+
+test "single-pass URI component decoding for SS2022, Trojan, Naive and raw Clash YAML" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines, .format = .fancyss };
+
+    // 1. Plaintext SIP022 SS2022: literal '+', %2B, %3D, %3A, %40, %25, %253D, space, invalid %zz
+    var n1 = try parseLine(a, "ss://2022-blake3-aes-128-gcm:a+b%2Bc%3Dd%3Ae%40f%25g%253Dh%20i%zz@1.2.3.4:443#SS2022-Plain", opts);
+    defer n1.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-128-gcm", n1.method.?);
+    try std.testing.expectEqualStrings("a+b+c=d:e@f%g%3Dh i%zz", n1.password.?);
+
+    // 2. Plaintext SIP022 SS2022 where separator ':' itself is %3A
+    var n2 = try parseLine(a, "ss://2022-blake3-aes-256-gcm%3AkeyA%3D%3D%3AkeyB%3D%3D@1.2.3.4:443#SS2022-EncodedColon", opts);
+    defer n2.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-256-gcm", n2.method.?);
+    try std.testing.expectEqualStrings("keyA==:keyB==", n2.password.?);
+
+    // 3. Base64 userinfo with %3D padding
+    const b64_ss = try base64EncodeAlloc(a, "2022-blake3-aes-128-gcm:foo+bar/baz==:qux==");
+    defer a.free(b64_ss);
+    const trimmed_b64 = std.mem.trimRight(u8, b64_ss, "=");
+    var pct_uri = std.ArrayList(u8){};
+    defer pct_uri.deinit(a);
+    try pct_uri.appendSlice(a, "ss://");
+    try pct_uri.appendSlice(a, trimmed_b64);
+    for (0..(b64_ss.len - trimmed_b64.len)) |_| try pct_uri.appendSlice(a, "%3D");
+    try pct_uri.appendSlice(a, "@1.2.3.4:443#SS2022-B64");
+    var n3 = try parseLine(a, pct_uri.items, opts);
+    defer n3.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-128-gcm", n3.method.?);
+    try std.testing.expectEqualStrings("foo+bar/baz==:qux==", n3.password.?);
+
+    // 4. Legacy Base64 userinfo whose decoded password contains literal %3D must NOT double-decode
+    const b64_lit = try base64EncodeAlloc(a, "aes-256-gcm:raw+a%3Dpass%25");
+    defer a.free(b64_lit);
+    const lit_uri = try std.fmt.allocPrint(a, "ss://{s}@1.2.3.4:443#SS-Lit", .{b64_lit});
+    defer a.free(lit_uri);
+    var n4 = try parseLine(a, lit_uri, opts);
+    defer n4.deinit(a);
+    try std.testing.expectEqualStrings("raw+a%3Dpass%25", n4.password.?);
+
+    // 5. Trojan URI: split before decode, single pass, preserves '+' and invalid '%zz'
+    var n5 = try parseLine(a, "trojan://p+1%2B2%3D3%3A4%405%256%253D7%208%zz@t.example.com:443?sni=t.example.com#Trojan-Pct", opts);
+    defer n5.deinit(a);
+    try std.testing.expectEqualStrings("p+1+2=3:4@5%6%3D7 8%zz", n5.password.?);
+
+    // 6. NaiveProxy https & quic: split before decode, decode user & pass once, preserves '+' and '%zz'
+    for ([_][]const u8{ "naive+https", "naive+quic" }) |scheme| {
+        const uri = try std.fmt.allocPrint(a, "{s}://%20u%40%3A+%2541%20:%20p%3A%40%2B%253D%20%zz@[2001:db8::1]:8443/#Naive-Pct", .{scheme});
+        defer a.free(uri);
+        var n6 = try parseLine(a, uri, opts);
+        defer n6.deinit(a);
+        try std.testing.expectEqualStrings(" u@:+%41 ", n6.username.?);
+        try std.testing.expectEqualStrings(" p:@+%3D %zz", n6.password.?);
+        try std.testing.expectEqualStrings("2001:db8::1", n6.server);
+        try std.testing.expectEqual(@as(u16, 8443), n6.port);
+    }
+
+    // 7. Clash YAML must NOT percent-decode credentials
+    const yaml_sample =
+        "proxies:\n" ++
+        "  - {name: Y-SS, type: ss, server: s.example.com, port: 443, cipher: 2022-blake3-aes-128-gcm, password: 'a+b%2B%3D%253D'}\n" ++
+        "  - {name: Y-Trojan, type: trojan, server: t.example.com, port: 443, password: 'p+1%40%3A%253D'}\n";
+    var yres = try parseSubscription(a, yaml_sample, opts);
+    defer yres.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), yres.nodes.items.len);
+    try std.testing.expectEqualStrings("a+b%2B%3D%253D", yres.nodes.items[0].password.?);
+    try std.testing.expectEqualStrings("p+1%40%3A%253D", yres.nodes.items[1].password.?);
 }
