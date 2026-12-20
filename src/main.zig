@@ -3189,71 +3189,68 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
         plugin_value = try queryValueAlloc(allocator, query_split.query, "plugin");
     }
 
-    const raw_candidate = extractSsUserinfoCandidate(body);
-    const has_raw_colon = std.mem.indexOfScalar(u8, raw_candidate, ':') != null;
-    var pct_candidate_owned: ?[]u8 = null;
-    defer if (pct_candidate_owned) |buf| allocator.free(buf);
-    var main_decoded: ?[]u8 = null;
-    defer if (main_decoded) |buf| allocator.free(buf);
-    var decoded_method_owned: ?[]u8 = null;
-    defer if (decoded_method_owned) |buf| allocator.free(buf);
-    var decoded_password_owned: ?[]u8 = null;
-    defer if (decoded_password_owned) |buf| allocator.free(buf);
+    var pct_userinfo_owned: ?[]u8 = null;
+    defer if (pct_userinfo_owned) |buf| allocator.free(buf);
+    var base64_userinfo_owned: ?[]u8 = null;
+    defer if (base64_userinfo_owned) |buf| allocator.free(buf);
+    var legacy_decoded_owned: ?[]u8 = null;
+    defer if (legacy_decoded_owned) |buf| allocator.free(buf);
 
     var method: []const u8 = "";
     var password: []const u8 = "";
     var hostport: []const u8 = "";
 
-    if (has_raw_colon) {
-        const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
-        const userinfo = body[0..at];
-        const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
-        decoded_method_owned = try percentDecodeLenientAlloc(allocator, userinfo[0..mp]);
-        decoded_password_owned = try percentDecodeLenientAlloc(allocator, userinfo[mp + 1 ..]);
-        method = decoded_method_owned.?;
-        password = decoded_password_owned.?;
+    if (std.mem.lastIndexOfScalar(u8, body, '@')) |at| {
+        // A raw '@' separates userinfo from host. Decode the entire userinfo
+        // component once before choosing its representation. In particular,
+        // the SIP022 method/password separator may be '%3A' while the
+        // multi-user key separator remains a literal ':' inside the
+        // password, so splitting before decoding picks the wrong colon.
+        const raw_userinfo = body[0..at];
         hostport = body[at + 1 ..];
-    } else {
-        const decoded_candidate = blk: {
-            if (std.mem.indexOfScalar(u8, raw_candidate, '%') != null) {
-                pct_candidate_owned = try percentDecodeLenientAlloc(allocator, raw_candidate);
-                break :blk pct_candidate_owned.?;
-            }
-            break :blk raw_candidate;
-        };
-        main_decoded = try maybeDecodeBase64Lossy(allocator, decoded_candidate);
+        const decoded_userinfo = if (std.mem.indexOfScalar(u8, raw_userinfo, '%') != null) blk: {
+            pct_userinfo_owned = try percentDecodeLenientAlloc(allocator, raw_userinfo);
+            break :blk pct_userinfo_owned.?;
+        } else raw_userinfo;
 
-        if (main_decoded) |decoded| {
-            const decoded_parts = if (remark.len == 0)
-                splitFragment(decoded)
-            else
-                splitFragment(decoded[0..decoded.len]);
-            if (remark.len == 0 and decoded_parts.fragment.len > 0) {
-                inner_remark = try sanitizeSsRemarkAlloc(allocator, decoded_parts.fragment);
-            }
-            if (std.mem.indexOfScalar(u8, decoded_parts.before, '@')) |_| {
-                const at = std.mem.lastIndexOfScalar(u8, decoded_parts.before, '@').?;
-                const userinfo = decoded_parts.before[0..at];
-                hostport = decoded_parts.before[at + 1 ..];
-                const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
-                method = userinfo[0..mp];
-                password = userinfo[mp + 1 ..];
-            } else {
-                const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
-                const userinfo_decoded = decoded_parts.before;
-                const mp = std.mem.indexOfScalar(u8, userinfo_decoded, ':') orelse return error.InvalidUri;
-                method = userinfo_decoded[0..mp];
-                password = userinfo_decoded[mp + 1 ..];
-                hostport = body[at + 1 ..];
-            }
+        if (std.mem.indexOfScalar(u8, decoded_userinfo, ':')) |mp| {
+            method = decoded_userinfo[0..mp];
+            password = decoded_userinfo[mp + 1 ..];
         } else {
-            const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
-            const userinfo = decoded_candidate;
-            const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
-            method = userinfo[0..mp];
-            password = userinfo[mp + 1 ..];
-            hostport = body[at + 1 ..];
+            // Base64 userinfo encodes only method:password; host:port stays in
+            // the raw URI. Do not interpret '@' or '#' returned by Base64
+            // decoding as URI delimiters -- they are valid password bytes.
+            const decoded = (try maybeDecodeBase64Lossy(allocator, decoded_userinfo)) orelse return error.InvalidUri;
+            base64_userinfo_owned = decoded;
+            const mp = std.mem.indexOfScalar(u8, decoded, ':') orelse return error.InvalidUri;
+            method = decoded[0..mp];
+            password = decoded[mp + 1 ..];
         }
+    } else {
+        // Legacy full-Base64 form: base64(method:password@host:port#remark).
+        const decoded_candidate = if (std.mem.indexOfScalar(u8, body, '%') != null) blk: {
+            pct_userinfo_owned = try percentDecodeLenientAlloc(allocator, body);
+            break :blk pct_userinfo_owned.?;
+        } else body;
+        const decoded = (try maybeDecodeBase64Lossy(allocator, decoded_candidate)) orelse return error.InvalidUri;
+        legacy_decoded_owned = decoded;
+
+        // Only a '#' after the final '@' can start the legacy inner fragment;
+        // '#' before it belongs to the password.
+        const at = std.mem.lastIndexOfScalar(u8, decoded, '@') orelse return error.InvalidUri;
+        const userinfo = decoded[0..at];
+        var rest = decoded[at + 1 ..];
+        if (std.mem.indexOfScalar(u8, rest, '#')) |hash| {
+            const fragment = rest[hash + 1 ..];
+            if (remark.len == 0 and fragment.len > 0) {
+                inner_remark = try sanitizeSsRemarkAlloc(allocator, fragment);
+            }
+            rest = rest[0..hash];
+        }
+        hostport = rest;
+        const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
+        method = userinfo[0..mp];
+        password = userinfo[mp + 1 ..];
     }
     hostport = std.mem.trimRight(u8, hostport, "/");
 
@@ -3855,11 +3852,6 @@ fn fragmentOrDefault(allocator: std.mem.Allocator, line: []const u8, fallback: [
     const parts = splitFragment(line);
     if (parts.fragment.len == 0) return allocator.dupe(u8, fallback);
     return try urlDecodeAlloc(allocator, parts.fragment);
-}
-
-fn extractSsUserinfoCandidate(body: []const u8) []const u8 {
-    const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return body;
-    return body[0..at];
 }
 
 fn writeJsonString(writer: anytype, value: []const u8) !void {
@@ -4965,6 +4957,14 @@ test "single-pass URI component decoding for SS2022, Trojan, Naive and raw Clash
     try std.testing.expectEqualStrings("2022-blake3-aes-256-gcm", n2.method.?);
     try std.testing.expectEqualStrings("keyA==:keyB==", n2.password.?);
 
+    // 2b. Mixed separators: method separator is %3A while the multi-user key
+    // separator remains a literal ':' inside the password.
+    var n2_mixed = try parseLine(a, "ss://2022-blake3-aes-256-gcm%3AkeyA%3D%3D:keyB%3D%3D@1.2.3.4:443#SS2022-MixedSep", opts);
+    defer n2_mixed.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-256-gcm", n2_mixed.method.?);
+    try std.testing.expectEqualStrings("keyA==:keyB==", n2_mixed.password.?);
+    try std.testing.expectEqualStrings("1.2.3.4", n2_mixed.server);
+
     // 3. Base64 userinfo with %3D padding
     const b64_ss = try base64EncodeAlloc(a, "2022-blake3-aes-128-gcm:foo+bar/baz==:qux==");
     defer a.free(b64_ss);
@@ -4988,6 +4988,37 @@ test "single-pass URI component decoding for SS2022, Trojan, Naive and raw Clash
     var n4 = try parseLine(a, lit_uri, opts);
     defer n4.deinit(a);
     try std.testing.expectEqualStrings("raw+a%3Dpass%25", n4.password.?);
+
+    // 4b. Base64 userinfo with '@' / '#' in the decoded password. Those bytes
+    // belong to the credential and must not split host or fragment after
+    // Base64 decoding.
+    const b64_at_pass = try base64EncodeAlloc(a, "aes-256-gcm:a@b");
+    defer a.free(b64_at_pass);
+    const at_pass_uri = try std.fmt.allocPrint(a, "ss://{s}@1.2.3.4:443#SS-B64-At", .{b64_at_pass});
+    defer a.free(at_pass_uri);
+    var n4_at = try parseLine(a, at_pass_uri, opts);
+    defer n4_at.deinit(a);
+    try std.testing.expectEqualStrings("1.2.3.4", n4_at.server);
+    try std.testing.expectEqualStrings("a@b", n4_at.password.?);
+
+    const b64_hash_pass = try base64EncodeAlloc(a, "aes-256-gcm:a#b");
+    defer a.free(b64_hash_pass);
+    const hash_pass_uri = try std.fmt.allocPrint(a, "ss://{s}@1.2.3.4:443#SS-B64-Hash", .{b64_hash_pass});
+    defer a.free(hash_pass_uri);
+    var n4_hash = try parseLine(a, hash_pass_uri, opts);
+    defer n4_hash.deinit(a);
+    try std.testing.expectEqualStrings("a#b", n4_hash.password.?);
+
+    // 4c. Legacy full-Base64 form must only treat '#' after '@' as fragment.
+    const b64_legacy_hash = try base64EncodeAlloc(a, "aes-256-gcm:a#b@1.2.3.4:443");
+    defer a.free(b64_legacy_hash);
+    const legacy_hash_uri = try std.fmt.allocPrint(a, "ss://{s}#SS-Legacy-Hash", .{b64_legacy_hash});
+    defer a.free(legacy_hash_uri);
+    var n4_legacy_hash = try parseLine(a, legacy_hash_uri, opts);
+    defer n4_legacy_hash.deinit(a);
+    try std.testing.expectEqualStrings("1.2.3.4", n4_legacy_hash.server);
+    try std.testing.expectEqual(@as(u16, 443), n4_legacy_hash.port);
+    try std.testing.expectEqualStrings("a#b", n4_legacy_hash.password.?);
 
     // 5. Trojan URI: split before decode, single pass, preserves '+' and invalid '%zz'
     var n5 = try parseLine(a, "trojan://p+1%2B2%3D3%3A4%405%256%253D7%208%zz@t.example.com:443?sni=t.example.com#Trojan-Pct", opts);
