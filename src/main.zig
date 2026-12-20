@@ -3626,7 +3626,7 @@ fn normalizeHy2Ports(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
             if (bound_count > 2) return error.InvalidUri;
             const bound = std.mem.trim(u8, raw_bound, " \t\r\n");
             if (bound.len == 0 or std.mem.trim(u8, bound, "0123456789").len != 0) return error.InvalidUri;
-            const port = try parsePort(bound);
+            const port = parsePort(bound) catch return error.InvalidUri;
             if (port == 0) return error.InvalidUri;
             if (first_port != 0) {
                 if (port < first_port) return error.InvalidUri;
