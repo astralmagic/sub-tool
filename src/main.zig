@@ -3640,40 +3640,18 @@ fn normalizeHy2Ports(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
-fn isValidHy2PortSpec(text: []const u8) bool {
-    const trimmed_all = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed_all.len == 0) return false;
-    var ports = std.mem.splitAny(u8, trimmed_all, ",/");
-    while (ports.next()) |raw_item| {
-        const item = std.mem.trim(u8, raw_item, " \t\r\n");
-        if (item.len == 0) return false;
-        var bounds = std.mem.splitAny(u8, item, "-:");
-        var first_port: u16 = 0;
-        var bound_count: usize = 0;
-        while (bounds.next()) |raw_bound| {
-            bound_count += 1;
-            if (bound_count > 2) return false;
-            const bound = std.mem.trim(u8, raw_bound, " \t\r\n");
-            if (bound.len == 0 or std.mem.trim(u8, bound, "0123456789").len != 0) return false;
-            const port = parsePort(bound) catch return false;
-            if (port == 0) return false;
-            if (first_port != 0 and port < first_port) return false;
-            first_port = port;
-        }
-    }
-    return true;
-}
-
 fn splitHy2HostPortText(hostport: []const u8) !struct { host: []const u8, port_text: []const u8 } {
     if (hostport.len == 0) return error.InvalidUri;
     if (hostport[0] != '[') {
         if (std.mem.indexOfScalar(u8, hostport, ':')) |first_colon| {
             if (std.mem.lastIndexOfScalar(u8, hostport, ':') != first_colon) {
+                if (std.net.Address.parseIp6(hostport, 0)) |_| {
+                    return .{ .host = hostport, .port_text = "" };
+                } else |_| {}
                 const candidate_host = hostport[0..first_colon];
                 const candidate_ports = hostport[first_colon + 1 ..];
-                if (candidate_host.len > 0 and isValidHy2PortSpec(candidate_ports)) {
-                    return .{ .host = candidate_host, .port_text = candidate_ports };
-                }
+                if (candidate_host.len == 0) return error.InvalidUri;
+                return .{ .host = candidate_host, .port_text = candidate_ports };
             }
         }
     }
