@@ -3235,9 +3235,11 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
         const decoded = (try maybeDecodeBase64Lossy(allocator, decoded_candidate)) orelse return error.InvalidUri;
         legacy_decoded_owned = decoded;
 
-        // Only a '#' after the final '@' can start the legacy inner fragment;
-        // '#' before it belongs to the password.
-        const at = std.mem.lastIndexOfScalar(u8, decoded, '@') orelse return error.InvalidUri;
+        // Pick the rightmost '@' followed by a valid explicit host:port (before
+        // any inner '#fragment'), so '@' inside an inner '#team@home' remark is
+        // not mistaken for the authority separator while '#'/'@' inside the
+        // password stay intact.
+        const at = findLegacySsAuthoritySplit(decoded) orelse return error.InvalidUri;
         const userinfo = decoded[0..at];
         var rest = decoded[at + 1 ..];
         if (std.mem.indexOfScalar(u8, rest, '#')) |hash| {
@@ -3818,6 +3820,48 @@ const HostPort = struct {
         allocator.free(self.host);
     }
 };
+
+fn hasExplicitHostPort(raw: []const u8) bool {
+    const hostport = std.mem.trimRight(u8, raw, "/");
+    if (hostport.len == 0) return false;
+    var host: []const u8 = "";
+    var port_text: []const u8 = "";
+    if (hostport[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, hostport, ']') orelse return false;
+        host = hostport[1..end];
+        if (end + 2 >= hostport.len or hostport[end + 1] != ':') return false;
+        port_text = hostport[end + 2 ..];
+    } else {
+        const colon = std.mem.indexOfScalar(u8, hostport, ':') orelse return false;
+        if (std.mem.lastIndexOfScalar(u8, hostport, ':') != colon) return false;
+        host = hostport[0..colon];
+        port_text = hostport[colon + 1 ..];
+    }
+    if (host.len == 0 or port_text.len == 0) return false;
+    for (host) |ch| {
+        if (ch <= 0x20 or ch == '@' or ch == '#' or ch == '/') return false;
+    }
+    const port = parsePort(port_text) catch return false;
+    return port > 0;
+}
+
+fn findLegacySsAuthoritySplit(decoded: []const u8) ?usize {
+    var end = decoded.len;
+    var fallback: ?usize = null;
+    while (std.mem.lastIndexOfScalar(u8, decoded[0..end], '@')) |at| {
+        const userinfo = decoded[0..at];
+        if (std.mem.indexOfScalar(u8, userinfo, ':')) |mp| {
+            if (mp > 0) {
+                if (fallback == null) fallback = at;
+                const after = decoded[at + 1 ..];
+                const hp_part = if (std.mem.indexOfScalar(u8, after, '#')) |hash| after[0..hash] else after;
+                if (hasExplicitHostPort(hp_part)) return at;
+            }
+        }
+        end = at;
+    }
+    return fallback;
+}
 
 fn splitHostPortAlloc(allocator: std.mem.Allocator, hostport: []const u8) !HostPort {
     var host: []const u8 = hostport;
@@ -5009,7 +5053,8 @@ test "single-pass URI component decoding for SS2022, Trojan, Naive and raw Clash
     defer n4_hash.deinit(a);
     try std.testing.expectEqualStrings("a#b", n4_hash.password.?);
 
-    // 4c. Legacy full-Base64 form must only treat '#' after '@' as fragment.
+    // 4c. Legacy full-Base64 form must only treat '#' after '@' as fragment,
+    // and must not confuse '@' inside an inner '#remark' with the authority separator.
     const b64_legacy_hash = try base64EncodeAlloc(a, "aes-256-gcm:a#b@1.2.3.4:443");
     defer a.free(b64_legacy_hash);
     const legacy_hash_uri = try std.fmt.allocPrint(a, "ss://{s}#SS-Legacy-Hash", .{b64_legacy_hash});
@@ -5019,6 +5064,28 @@ test "single-pass URI component decoding for SS2022, Trojan, Naive and raw Clash
     try std.testing.expectEqualStrings("1.2.3.4", n4_legacy_hash.server);
     try std.testing.expectEqual(@as(u16, 443), n4_legacy_hash.port);
     try std.testing.expectEqualStrings("a#b", n4_legacy_hash.password.?);
+
+    const b64_legacy_at_remark = try base64EncodeAlloc(a, "aes-256-gcm:pass@s.example.com:8443#team@home");
+    defer a.free(b64_legacy_at_remark);
+    const legacy_at_remark_uri = try std.fmt.allocPrint(a, "ss://{s}", .{b64_legacy_at_remark});
+    defer a.free(legacy_at_remark_uri);
+    var n4_legacy_at_remark = try parseLine(a, legacy_at_remark_uri, opts);
+    defer n4_legacy_at_remark.deinit(a);
+    try std.testing.expectEqualStrings("s.example.com", n4_legacy_at_remark.server);
+    try std.testing.expectEqual(@as(u16, 8443), n4_legacy_at_remark.port);
+    try std.testing.expectEqualStrings("pass", n4_legacy_at_remark.password.?);
+    try std.testing.expectEqualStrings("team@home", n4_legacy_at_remark.name);
+
+    const b64_legacy_both = try base64EncodeAlloc(a, "aes-256-gcm:a#b@c@[2001:db8::1]:8443#team@home");
+    defer a.free(b64_legacy_both);
+    const legacy_both_uri = try std.fmt.allocPrint(a, "ss://{s}", .{b64_legacy_both});
+    defer a.free(legacy_both_uri);
+    var n4_legacy_both = try parseLine(a, legacy_both_uri, opts);
+    defer n4_legacy_both.deinit(a);
+    try std.testing.expectEqualStrings("2001:db8::1", n4_legacy_both.server);
+    try std.testing.expectEqual(@as(u16, 8443), n4_legacy_both.port);
+    try std.testing.expectEqualStrings("a#b@c", n4_legacy_both.password.?);
+    try std.testing.expectEqualStrings("team@home", n4_legacy_both.name);
 
     // 5. Trojan URI: split before decode, single pass, preserves '+' and invalid '%zz'
     var n5 = try parseLine(a, "trojan://p+1%2B2%3D3%3A4%405%256%253D7%208%zz@t.example.com:443?sni=t.example.com#Trojan-Pct", opts);
