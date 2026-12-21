@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.24";
+const app_version = "0.1.26";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3224,10 +3224,6 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
         const decoded = (try maybeDecodeBase64Lossy(allocator, decoded_candidate)) orelse return error.InvalidUri;
         legacy_decoded_owned = decoded;
 
-        // Pick the rightmost '@' followed by a valid explicit host:port (before
-        // any inner '#fragment'), so '@' inside an inner '#team@home' remark is
-        // not mistaken for the authority separator while '#'/'@' inside the
-        // password stay intact.
         const at = findLegacySsAuthoritySplit(decoded) orelse return error.InvalidUri;
         const userinfo = decoded[0..at];
         var rest = decoded[at + 1 ..];
@@ -3722,22 +3718,23 @@ fn hasExplicitHostPort(raw: []const u8) bool {
     return port > 0;
 }
 
+// In legacy full-Base64 links the password may contain both '@' and '#'.
+// Stop at the first complete @host:port# so an endpoint-like remark can
+// never replace the server. Retain the default-port fallback for old links.
 fn findLegacySsAuthoritySplit(decoded: []const u8) ?usize {
-    var end = decoded.len;
-    var fallback: ?usize = null;
-    while (std.mem.lastIndexOfScalar(u8, decoded[0..end], '@')) |at| {
-        const userinfo = decoded[0..at];
-        if (std.mem.indexOfScalar(u8, userinfo, ':')) |mp| {
-            if (mp > 0) {
-                if (fallback == null) fallback = at;
-                const after = decoded[at + 1 ..];
-                const hp_part = if (std.mem.indexOfScalar(u8, after, '#')) |hash| after[0..hash] else after;
-                if (hasExplicitHostPort(hp_part)) return at;
-            }
+    const mp = std.mem.indexOfScalar(u8, decoded, ':') orelse return null;
+    if (mp == 0) return null;
+    var candidate: ?usize = null;
+    for (decoded[mp + 1 ..], mp + 1..) |ch, i| {
+        if (ch == '@') candidate = i;
+        if (ch != '#') continue;
+        if (candidate) |at| {
+            if (hasExplicitHostPort(decoded[at + 1 .. i])) return at;
+            candidate = null;
         }
-        end = at;
     }
-    return fallback;
+    const at = std.mem.lastIndexOfScalar(u8, decoded, '@') orelse return null;
+    return if (at > mp) at else null;
 }
 
 fn splitHostPortAlloc(allocator: std.mem.Allocator, hostport: []const u8) !HostPort {
@@ -4519,6 +4516,24 @@ test "parse ss link with plugin query" {
     try std.testing.expectEqualStrings("🇭🇰 香港 01 [obfs]", node.name);
     try std.testing.expectEqualStrings("abb9f910fc9f4ababffb16db3cfd972e.ss03.net", node.server);
     try std.testing.expectEqual(@as(u16, 22401), node.port);
+}
+
+test "legacy SS ignores explicit endpoints in the remark" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "team@home:443", "user@eu.example.com:9443", "team@[2001:db8::1]:80#more" }) |name| {
+        const raw = try std.fmt.allocPrint(a, "aes-256-gcm:a@b#c@s.example.com:8443#{s}", .{name});
+        defer a.free(raw);
+        const b64 = try base64EncodeAlloc(a, raw);
+        defer a.free(b64);
+        const uri = try std.fmt.allocPrint(a, "ss://{s}", .{b64});
+        defer a.free(uri);
+        var node = try parseSs(a, uri, .{ .command = .parse_uri_lines });
+        defer node.deinit(a);
+        try std.testing.expectEqualStrings("s.example.com", node.server);
+        try std.testing.expectEqual(@as(u16, 8443), node.port);
+        try std.testing.expectEqualStrings("a@b#c", node.password.?);
+        try std.testing.expectEqualStrings(name, node.name);
+    }
 }
 
 test "parse ss link with inline base64 remark cesu8" {
